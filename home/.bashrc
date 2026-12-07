@@ -20,3 +20,5 @@ command -v mise >/dev/null && eval "$(mise activate bash)"
 if [[ -f "$HOME/.localrc" ]]; then
   source "$HOME/.localrc"
 fi
+
+. "$HOME/.local/share/../bin/env"

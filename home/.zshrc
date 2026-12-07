@@ -42,3 +42,5 @@ export NVM_DIR="$HOME/.nvm"
 
 # mise activation
 eval "$(mise activate zsh)"
+
+. "$HOME/.local/share/../bin/env"
