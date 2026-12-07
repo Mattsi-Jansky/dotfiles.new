@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot Ghostty tabs so they can be reopened after a crash
+
+[Service]
+ExecStart=%h/.local/bin/ghostty-session watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

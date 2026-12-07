@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""Snapshot and restore Ghostty tabs on Linux.
+
+Ghostty only restores windows on macOS (`window-save-state`). This fills the
+gap from the outside, with nothing but the standard library:
+
+  watch    Runs as a systemd user service. Every few seconds it reads /proc to
+           find each Ghostty surface (tab or split), its shell, working
+           directory and foreground command, and writes them to disk whenever
+           they change. The write is fsynced, so it survives a hard freeze.
+  restore  Reopens the tabs of a previous session through Ghostty's own IPC
+           (`ghostty +new-tab`). Claude Code sessions are resumed; any other
+           command that was running is typed at the prompt, ready for Enter.
+  list     Shows the saved sessions.
+  show     Shows the tabs in a session (0 is the live one).
+  auto     Called from the shell rc: reopens the previous session the first
+           time a shell starts in a new Ghostty. Each session is offered
+           once, so the tabs it opens do not trigger it again.
+
+Limits: Ghostty does not say which window a surface belongs to, or whether it
+is a tab or a split, so everything comes back as tabs in one window, in the
+order it was first opened. Scrollback and manually set tab titles are lost.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ghostty-session"
+CURRENT = STATE / "current.json"
+SESSIONS = STATE / "sessions"
+RUN = STATE / "run"
+CLAUDE_HOME = Path.home() / ".claude"
+
+KEEP_SESSIONS = 20
+WATCH_INTERVAL = 5
+HANDSHAKE_TIMEOUT = 5
+PREFILL_ENV = "GHOSTTY_SESSION_PREFILL"
+
+DIM, RESET = "\033[2m", "\033[0m"
+
+
+# ── /proc ────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Proc:
+    pid: int
+    ppid: int
+    pgrp: int
+    sid: int
+    tty: int
+    tpgid: int
+    start: int  # clock ticks since boot; with the pid it identifies a process
+
+
+def parse_stat(raw: str) -> Proc:
+    # The command name sits in parentheses and may itself contain spaces or
+    # parentheses, so split on the last ")".
+    head, _, rest = raw.rpartition(")")
+    f = rest.split()
+    return Proc(pid=int(head.split("(", 1)[0]), ppid=int(f[1]), pgrp=int(f[2]),
+                sid=int(f[3]), tty=int(f[4]), tpgid=int(f[5]), start=int(f[19]))
+
+
+def read_proc(pid: int) -> Proc | None:
+    try:
+        return parse_stat(Path(f"/proc/{pid}/stat").read_text())
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def my_procs() -> dict[int, Proc]:
+    uid, procs = os.getuid(), {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+        except OSError:
+            continue
+        proc = read_proc(int(entry.name))
+        if proc:
+            procs[proc.pid] = proc
+    return procs
+
+
+def cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+
+
+def link(pid: int, name: str) -> str | None:
+    try:
+        # The kernel appends " (deleted)" once the file is replaced, which is
+        # what a snap refresh does to a running Ghostty.
+        return os.readlink(f"/proc/{pid}/{name}").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def env_var(pid: int, name: str) -> str | None:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode(errors="replace")
+    return None
+
+
+def boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+# ── Snapshot ─────────────────────────────────────────────────────────────────
+
+def is_sh_wrapper(argv: list[str]) -> bool:
+    return len(argv) >= 3 and os.path.basename(argv[0]) in ("sh", "dash", "bash") and argv[1] == "-c"
+
+
+def is_restore_wrapper(argv: list[str]) -> bool:
+    return "_tab" in argv and any(os.path.basename(a) == "ghostty-session" for a in argv)
+
+
+def claude_session(proc: Proc) -> dict | None:
+    """Claude Code records each running session under ~/.claude/sessions/<pid>.json."""
+    try:
+        data = json.loads((CLAUDE_HOME / "sessions" / f"{proc.pid}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("sessionId"):
+        return None
+    # A stale file can outlive its process and meet a reused pid.
+    if str(data.get("procStart", proc.start)) != str(proc.start):
+        return None
+    return {"id": data["sessionId"], "name": data.get("name") or ""}
+
+
+def tab_record(surface: Proc, procs: dict[int, Proc], children: dict[int, list[Proc]]) -> dict | None:
+    surface_id = env_var(surface.pid, "GHOSTTY_SURFACE_ID")
+    if not surface_id:
+        return None
+
+    # Ghostty starts `command` through `/bin/sh -c`, so the real shell is one
+    # level down.
+    shell = surface
+    while is_sh_wrapper(cmdline(shell.pid)) and len(children[shell.pid]) == 1:
+        shell = children[shell.pid][0]
+    shell_argv = cmdline(shell.pid)
+    if not shell_argv or is_restore_wrapper(shell_argv):
+        return None  # a tab that is still being restored
+
+    record = {
+        "surface_id": surface_id,
+        "started": surface.start,
+        "cwd": link(shell.pid, "cwd") or str(Path.home()),
+        "shell": link(shell.pid, "exe") or shell_argv[0],
+        "fg": None,
+    }
+
+    # The terminal's foreground process group is the shell's own while it
+    # waits at the prompt, and the running job's otherwise.
+    current = read_proc(shell.pid) or shell
+    if current.tpgid > 0 and current.tpgid != current.pgrp:
+        job = sorted((p for p in procs.values() if p.pgrp == current.tpgid and p.sid == current.sid),
+                     key=lambda p: (p.pid != current.tpgid, p.start))
+        if job and (argv := cmdline(job[0].pid)):
+            fg = {"argv": argv}
+            for proc in job:
+                if session := claude_session(proc):
+                    fg["claude"] = session
+                    break
+            record["fg"] = fg
+    return record
+
+
+def scan() -> dict:
+    procs = my_procs()
+    children: dict[int, list[Proc]] = defaultdict(list)
+    for proc in procs.values():
+        children[proc.ppid].append(proc)
+
+    ghostty, tabs = [], []
+    for proc in procs.values():
+        if os.path.basename(link(proc.pid, "exe") or "") != "ghostty":
+            continue
+        surfaces = [c for c in children[proc.pid] if c.tty]
+        if not surfaces:
+            continue  # e.g. a short-lived `ghostty +new-tab`
+        ghostty.append([proc.pid, proc.start])
+        for surface in surfaces:
+            if record := tab_record(surface, procs, children):
+                tabs.append(record)
+
+    tabs.sort(key=lambda t: t["started"])
+    return {"boot_id": boot_id(), "ghostty": sorted(ghostty), "tabs": tabs}
+
+
+def still_running(snapshot: dict) -> bool:
+    """True while any Ghostty process from the snapshot is alive."""
+    if snapshot.get("boot_id") != boot_id():
+        return False
+    for pid, start in snapshot.get("ghostty", []):
+        proc = read_proc(pid)
+        if proc and proc.start == start:
+            return True
+    return False
+
+
+# ── Storage ──────────────────────────────────────────────────────────────────
+
+def load(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("tabs"), list) else None
+
+
+def write_durably(path: Path, data: dict) -> None:
+    """Replace `path` so a power cut leaves either the old or the new file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def archives() -> list[Path]:
+    """Ended sessions, newest first."""
+    return sorted(SESSIONS.glob("*.json"), reverse=True) if SESSIONS.is_dir() else []
+
+
+def archive_current(snapshot: dict) -> None:
+    stamp = datetime.fromtimestamp(snapshot.get("saved_at", time.time())).strftime("%Y%m%d-%H%M%S")
+    write_durably(SESSIONS / f"{stamp}.json", snapshot)
+    CURRENT.unlink(missing_ok=True)
+    for old in archives()[KEEP_SESSIONS:]:
+        old.unlink(missing_ok=True)
+
+
+def sync() -> dict | None:
+    """Bring the saved state in line with what is running. Returns the live snapshot."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load(CURRENT)
+        if current and not still_running(current):
+            # That Ghostty is gone (quit, crash or reboot): its last snapshot
+            # becomes a session that can be restored.
+            archive_current(current)
+            current = None
+
+        live = scan()
+        if not live["tabs"]:
+            return current
+        if current and all(current.get(k) == live[k] for k in ("ghostty", "tabs")):
+            return current
+        live["saved_at"] = time.time()
+        write_durably(CURRENT, live)
+        return live
+
+
+# ── Describing sessions ──────────────────────────────────────────────────────
+
+def short_path(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def friendly_argv(argv: list[str]) -> list[str]:
+    """Show `claude` rather than the full path it was resolved to."""
+    head = argv[0]
+    if "/" in head:
+        found = shutil.which(os.path.basename(head))
+        if found and os.path.realpath(found) == os.path.realpath(head):
+            head = os.path.basename(head)
+    return [head, *argv[1:]]
+
+
+def claude_resumable(session_id: str) -> bool:
+    # Claude only writes a transcript once the conversation has a message.
+    return any((CLAUDE_HOME / "projects").glob(f"*/{session_id}.jsonl"))
+
+
+def describe_fg(tab: dict) -> str:
+    fg = tab.get("fg")
+    if not fg:
+        return ""
+    text = shlex.join(friendly_argv(fg["argv"]))
+    if claude := fg.get("claude"):
+        text += f"  [claude session {claude.get('name') or claude['id'][:8]}]"
+    return text
+
+
+def when(snapshot: dict) -> str:
+    return datetime.fromtimestamp(snapshot.get("saved_at", 0)).strftime("%a %d %b %H:%M")
+
+
+def is_trivial(snapshot: dict) -> bool:
+    tabs = snapshot["tabs"]
+    return len(tabs) == 0 or (len(tabs) == 1 and not tabs[0].get("fg"))
+
+
+def print_tabs(snapshot: dict) -> None:
+    for i, tab in enumerate(snapshot["tabs"], 1):
+        fg = describe_fg(tab)
+        print(f"  {i:>2}. {short_path(tab['cwd'])}" + (f"  {DIM}{fg}{RESET}" if fg else ""))
+
+
+def pick_archive(index: int) -> tuple[Path, dict]:
+    paths = archives()
+    if not 1 <= index <= len(paths):
+        sys.exit(f"No saved session {index}. Run `ghostty-session list`." if paths
+                 else "No saved sessions yet.")
+    snapshot = load(paths[index - 1])
+    if not snapshot:
+        sys.exit(f"Could not read {paths[index - 1]}")
+    return paths[index - 1], snapshot
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def cmd_watch(_args) -> None:
+    while True:
+        try:
+            sync()
+        except Exception as error:  # keep the service alive whatever /proc does
+            print(f"ghostty-session: {error!r}", file=sys.stderr, flush=True)
+        time.sleep(WATCH_INTERVAL)
+
+
+def cmd_list(_args) -> None:
+    live = sync()
+    if live:
+        print(f"  0. live now               {len(live['tabs'])} tabs")
+    for i, path in enumerate(archives(), 1):
+        if snapshot := load(path):
+            note = "  (restored)" if snapshot.get("restored") else ""
+            print(f"{i:>3}. {when(snapshot):<22} {len(snapshot['tabs'])} tabs{note}")
+    if not live and not archives():
+        print("Nothing saved yet.")
+
+
+def cmd_show(args) -> None:
+    live = sync()
+    if args.session == 0:
+        if not live:
+            sys.exit("Ghostty is not running.")
+        print("Live now:")
+        print_tabs(live)
+    else:
+        _, snapshot = pick_archive(args.session)
+        print(f"Session from {when(snapshot)}:")
+        print_tabs(snapshot)
+
+
+def claim_for_auto_restore() -> tuple[Path, dict] | None:
+    """Hands the latest session to one caller only, however many shells start at once."""
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        paths = archives()
+        snapshot = load(paths[0]) if paths else None
+        if not snapshot or snapshot.get("restored") or snapshot.get("auto_tried") or is_trivial(snapshot):
+            return None
+        snapshot["auto_tried"] = True
+        write_durably(paths[0], snapshot)
+        return paths[0], snapshot
+
+
+def cmd_auto(_args) -> None:
+    # Runs while a shell starts, so it must never fail loudly or block it.
+    try:
+        if not os.environ.get("GHOSTTY_SURFACE_ID"):
+            return
+        sync()
+        claimed = claim_for_auto_restore()
+        if not claimed:
+            return
+        path, snapshot = claimed
+        opened = reopen(path, snapshot, new_window=False)
+        print(f"{DIM}↻ reopened {opened} of {len(snapshot['tabs'])} tabs from {when(snapshot)}{RESET}")
+    except (Exception, SystemExit) as error:
+        print(f"{DIM}ghostty-session: could not reopen tabs ({error}); try `ghostty-session restore`{RESET}")
+
+
+def ghostty_bin() -> str:
+    candidates = [shutil.which("ghostty"),
+                  os.path.join(os.environ.get("GHOSTTY_BIN_DIR", ""), "ghostty"),
+                  "/snap/bin/ghostty"]
+    for candidate in candidates:
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    sys.exit("Could not find the ghostty binary.")
+
+
+def existing_dir(path: str) -> str:
+    current = Path(path)
+    while not current.is_dir() and current != current.parent:
+        current = current.parent
+    # Landing in / because nothing else is left helps nobody.
+    return str(current) if current.is_dir() and (current != Path("/") or path == "/") else str(Path.home())
+
+
+def cmd_restore(args) -> None:
+    live = sync()
+    if not live:
+        sys.exit("Ghostty is not running. Open it first, then run this again.")
+    path, snapshot = pick_archive(args.session)
+    tabs = snapshot["tabs"]
+    print(f"Session from {when(snapshot)}:")
+    print_tabs(snapshot)
+    if args.dry_run or not tabs:
+        return
+    opened = reopen(path, snapshot, args.new_window)
+    print(f"Reopened {opened} of {len(tabs)} tabs.")
+
+
+def reopen(path: Path, snapshot: dict, new_window: bool) -> int:
+    """Asks Ghostty for a tab per tab in the snapshot. Returns how many it accepted."""
+    tabs = snapshot["tabs"]
+    ghostty, script = ghostty_bin(), os.path.abspath(__file__)
+    RUN.mkdir(parents=True, exist_ok=True)
+    for stale in RUN.iterdir():  # left by tabs that started after we stopped waiting
+        if stale.stat().st_mtime < time.time() - 3600:
+            stale.unlink(missing_ok=True)
+    nonce = uuid.uuid4().hex[:8]
+
+    # Each new tab is opened next to the previous one by naming that tab's
+    # surface, which keeps them together and in order whatever has focus.
+    previous = None if new_window else os.environ.get("GHOSTTY_SURFACE_ID")
+    opened, wait = 0, HANDSHAKE_TIMEOUT
+    for i, tab in enumerate(tabs):
+        handshake = RUN / f"{nonce}.{i}"
+        if previous is None and i == 0:
+            command = [ghostty, "+new-window"]
+        else:
+            command = [ghostty, "+new-tab"] + ([f"--surface-id={previous}"] if previous else [])
+        command += [f"--working-directory={existing_dir(tab['cwd'])}",
+                    "-e", script, "_tab", str(path), str(i), str(handshake)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"  tab {i + 1}: ghostty refused: {(result.stderr or result.stdout).strip()}", file=sys.stderr)
+            continue
+
+        opened += 1
+
+        # The new tab reports its own surface id back through this file.
+        deadline = time.time() + wait
+        while not handshake.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        if handshake.exists():
+            previous = handshake.read_text().strip() or previous
+            handshake.unlink(missing_ok=True)
+        else:
+            # Ghostty only starts a tab's shell once its window is on screen
+            # (not while it sits on another virtual desktop, say). The tab is
+            # there and will start then, so stop waiting for this one and the
+            # rest rather than hold up the shell that called us.
+            wait = 0
+
+    if opened:
+        snapshot["restored"] = True
+        write_durably(path, snapshot)
+    return opened
+
+
+# ── Inside a restored tab ────────────────────────────────────────────────────
+
+def nu_quote(arg: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", arg):
+        return arg
+    if "'" not in arg:
+        return f"'{arg}'"
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# Types the command at the first prompt, once, without running it.
+NU_PREFILL_HOOK = (
+    "$env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {|| "
+    f"if ($env.{PREFILL_ENV}? | is-not-empty) {{ commandline edit --replace $env.{PREFILL_ENV}; "
+    f"hide-env {PREFILL_ENV} }} }})"
+)
+
+
+def tab_plan(tab: dict) -> tuple[str | None, list[str] | None]:
+    """Returns (command to run straight away, argv to leave at the prompt)."""
+    fg = tab.get("fg")
+    if not fg:
+        return None, None
+    claude = fg.get("claude")
+    if claude and re.fullmatch(r"[0-9a-fA-F-]+", claude["id"]) and claude_resumable(claude["id"]):
+        return f"claude --resume {claude['id']}", None
+    return None, friendly_argv(fg["argv"])
+
+
+def shell_command(shell: str, run: str | None, prefill: list[str] | None, env: dict) -> list[str]:
+    kind = os.path.basename(shell)
+    if kind == "nu":
+        steps = []
+        # Ghostty skips its shell integration for `-e` commands, so set it up
+        # the way Ghostty would have.
+        integration = os.path.join(env.get("GHOSTTY_RESOURCES_DIR", ""), "shell-integration")
+        if os.path.isdir(os.path.join(integration, "nushell")):
+            env["GHOSTTY_SHELL_INTEGRATION_XDG_DIR"] = integration
+            env["XDG_DATA_DIRS"] = f"{integration}:{env.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share'}"
+            steps.append("use ghostty *")
+        if prefill:
+            # `^` runs the program itself, not a nushell builtin of the same name.
+            env[PREFILL_ENV] = "^" + " ".join(nu_quote(a) for a in prefill)
+            steps.append(NU_PREFILL_HOOK)
+        if run:
+            steps.append(f"try {{ ^{run} }}")  # an error here would otherwise close the tab
+        return [shell, "--execute", "; ".join(steps)] if steps else [shell]
+    if kind == "fish":
+        return [shell, "-C", run] if run else [shell]
+    if run:
+        return [shell, "-i", "-c", f"{run}; exec {shlex.quote(shell)} -i"]
+    return [shell, "-i"]
+
+
+def cmd_tab(args) -> None:
+    # Report first, so a failure below cannot stall the restore.
+    handshake = Path(args.handshake)
+    try:
+        handshake.write_text(os.environ.get("GHOSTTY_SURFACE_ID", ""))
+    except OSError:
+        pass
+
+    snapshot = load(Path(args.archive)) or {"tabs": []}
+    tab = snapshot["tabs"][args.index] if args.index < len(snapshot["tabs"]) else {}
+    shell = tab.get("shell") or ""
+    if not os.access(shell, os.X_OK):
+        shell = os.environ.get("SHELL") or "/bin/sh"
+
+    run, prefill = tab_plan(tab)
+    env = dict(os.environ)
+    command = shell_command(shell, run, prefill, env)
+
+    note = f"↻ restored from {when(snapshot)}" if snapshot.get("saved_at") else "↻ restored"
+    if tab.get("cwd") and not os.path.isdir(tab["cwd"]):
+        note += f" · {short_path(tab['cwd'])} no longer exists"
+    if run:
+        note += " · resuming Claude session"
+    elif prefill and os.path.basename(shell) == "nu":
+        note += " · press Enter to run what was running"
+    elif prefill:
+        note += f" · was running: {shlex.join(prefill)}"
+    print(f"{DIM}{note}{RESET}", flush=True)
+
+    os.execvpe(command[0], command, env)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="ghostty-session", description="Snapshot and restore Ghostty tabs.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("watch", help="keep the snapshot up to date (run by systemd)").set_defaults(fn=cmd_watch)
+    sub.add_parser("list", help="list saved sessions").set_defaults(fn=cmd_list)
+
+    show = sub.add_parser("show", help="show the tabs in a session")
+    show.add_argument("session", nargs="?", type=int, default=0, help="number from `list` (default 0: live)")
+    show.set_defaults(fn=cmd_show)
+
+    restore = sub.add_parser("restore", help="reopen the tabs of a saved session")
+    restore.add_argument("session", nargs="?", type=int, default=1, help="number from `list` (default 1: the latest)")
+    restore.add_argument("--new-window", action="store_true", help="open a new window instead of adding to this one")
+    restore.add_argument("--dry-run", action="store_true", help="only show what would be reopened")
+    restore.set_defaults(fn=cmd_restore)
+
+    sub.add_parser("auto", help="reopen the previous session, once (for shell rc)").set_defaults(fn=cmd_auto)
+
+    tab = sub.add_parser("_tab")  # internal: the command each restored tab starts with
+    tab.add_argument("archive")
+    tab.add_argument("index", type=int)
+    tab.add_argument("handshake")
+    tab.set_defaults(fn=cmd_tab)
+
+    args = parser.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

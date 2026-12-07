@@ -19,6 +19,10 @@ source ~/.config/nushell/funcs.nu
 # Fortune prompt
 fortune | randomsay | lolcat
 
+# Reopen the tabs Ghostty had before it last quit or crashed. Only the first
+# shell of a new Ghostty does anything; see config/ghostty/ghostty-session.
+if (which ghostty-session | is-not-empty) { ^ghostty-session auto }
+
 # fnm auto-switch on cd (reads .nvmrc)
 $env.config = ($env.config
     | upsert hooks { default {} }
